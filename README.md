@@ -22,8 +22,8 @@ This module teaches Retrieval-Augmented Generation for enterprise knowledge. You
 
 - .NET 10 SDK
 - Git
-- A chat model and an embedding model
-- PostgreSQL or another vector store named in the lab
+- A chat model from Groq, OpenAI, or Ollama, and an embedding model from OpenAI or Ollama
+- PostgreSQL with vector support, or another vector store named in the lab
 - Sample PDF, Word, and text files created during the lab
 
 ## Labs
