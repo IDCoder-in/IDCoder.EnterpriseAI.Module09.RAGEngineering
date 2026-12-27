@@ -1,30 +1,50 @@
 # Module 09 – Retrieval-Augmented Generation
 
-This module teaches Retrieval-Augmented Generation for enterprise knowledge. You will ingest documents, extract text, chunk content, store embeddings, retrieve relevant passages, and generate answers with citations. Later labs add document authorization, a knowledge assistant, and incremental indexing.
+This module builds a local Northwind Knowledge Operations Platform. Warehouse, finance, and support staff ask questions about live orders and newly arrived documents. The platform stores operational data in SQL Server, document vectors in PostgreSQL with pgvector, caches recent retrievals in Redis, embeds text with Ollama, and generates answers with Groq when `GROQ_API_KEY` is set, otherwise with Ollama.
+
+Each lab is a self-contained slice of that platform. Later labs add ingestion, extraction, chunking, retrieval, citations, authorization, a knowledge API, and near-real-time incremental indexing.
 
 ## Learning objectives
 
 - Explain RAG architecture and why retrieval happens before generation.
-- Ingest PDF, Word, and text documents.
-- Chunk documents and store embeddings.
-- Retrieve passages and build an augmented prompt.
+- Run the local services the platform needs: Docker, SQL Server, PostgreSQL, Redis, and Ollama.
+- Ingest packing notes, SOPs, and invoices as they arrive.
+- Extract text from PDF, Word, and text documents.
+- Chunk documents and store embeddings in PostgreSQL.
+- Retrieve passages and combine them with live SQL Server order facts.
 - Generate answers that cite sources.
 - Enforce document-level authorization.
-- Build an enterprise knowledge assistant.
+- Host an enterprise knowledge assistant API.
 - Index new or changed documents without rebuilding the entire corpus.
 
 ## Prerequisites
 
 - ASP.NET Core and data-access experience.
 - Embeddings and vector search from Module 08, or equivalent experience generating and querying embeddings.
+- Docker Desktop running.
 
 ## Required software and technology
 
 - .NET 10 SDK
 - Git
-- A chat model from Groq, OpenAI, or Ollama, and an embedding model from OpenAI or Ollama
-- PostgreSQL with vector support, or another vector store named in the lab
+- Docker Desktop
+- SQL Server container `learnpath-sql` on `localhost,1433`
+- PostgreSQL with pgvector container `learnpath-pgvector` on `localhost:5433`
+- Redis container `learnpath-redis` on `localhost:6379`
+- Ollama container `learnpath-ollama` with `nomic-embed-text` and `llama3.2:1b`
+- A Groq API key for hosted chat, or Ollama for local chat
 - Sample PDF, Word, and text files created during the lab
+
+Start the local services before a lab that names them:
+
+```powershell
+docker start learnpath-sql
+docker start learnpath-pgvector
+docker start learnpath-redis
+docker start learnpath-ollama
+```
+
+If a container does not exist yet, create it with the commands in the LearnPath setup document.
 
 ## Labs
 
@@ -43,4 +63,4 @@ This module teaches Retrieval-Augmented Generation for enterprise knowledge. You
 
 ## Recommended learning sequence
 
-Follow the labs in the order listed above. Ingestion, extraction, chunking, and retrieval come before the first full RAG application.
+Follow the labs in the order listed above. Start the local Docker services before Lab 01. Ingestion, extraction, chunking, and retrieval come before the first full RAG application. Labs 11 and 12 run the near-real-time knowledge platform.
