@@ -2,394 +2,384 @@
 
 ## 1. Context
 
-The packing desk drops a revised note while the shift is still running. Rebuilding every embedding after one file change is wasteful. **Incremental indexing** hashes each file, updates only new or changed documents, and leaves the rest of the index in place.
+Documents change every day. If the index does not change with them, the assistant gives yesterday's answers. The simple solution is to build everything again each night. With 100,000 documents, that is slow and expensive, although only 20 of them have changed.
 
-This lab hosts a near-real-time worker:
+> **Concept – incremental indexing.** Compare the folder with the index, and do only the difference. It is like a shopping list: you do not empty the whole fridge and buy everything again. You look at what is **missing**, what is **bad** and what must be **thrown away**.
 
-1. Seed SQL Server and pgvector with the original `ORD-1001` packing note.
-2. Watch the `inbox` folder.
-3. When `packing-note-ORD-1001.txt` changes, re-extract, re-embed, and upsert only that document.
-4. Ask the knowledge API again and confirm the new lane is available.
+| Situation | Action |
+|---|---|
+| In the folder, not in the index | **Add** |
+| In both, with different content | **Change** |
+| In both, with the same content | Nothing |
+| Only in the index | **Delete** |
 
 ## 2. Goal
 
-Create a .NET 10 Web API named `IncrementalKnowledgeApi`.
-
-When the API is running:
-
-- The first index stores the original packing note with lane `B`
-- After the inbox file changes to lane `C`, the worker reindexes that file
-- `POST /api/knowledge/ask` returns a passage that contains `lane C`
+- Compare a full rebuild with an incremental run.
+- Recognise changes by content and not by date.
+- See what happens if you forget deleted files.
+- Save even more by comparing single chunks.
 
 ## 3. Prerequisites
 
-- .NET 10 SDK
-- Docker Desktop
-- A Groq API key, an OpenAI API key, or Ollama with `llama3.2:1b`
-- An OpenAI API key, or Ollama with `nomic-embed-text`
+- .NET 10 SDK (`dotnet --version` prints `10.0.x`)
 - PowerShell or another terminal
-- `curl.exe`
+- **One** AI provider: local Ollama (free, used for the outputs in this lab), or an OpenAI API key. Groq has no embedding model in this LearnPath
+
+Local setup with Docker Desktop. The `docker run` line is needed only the first time:
 
 ```powershell
-dotnet --version
-docker start learnpath-sql
-docker start learnpath-pgvector
+docker run -d --name learnpath-ollama -p 11434:11434 ollama/ollama
 docker start learnpath-ollama
-$env:GROQ_API_KEY = "<your-groq-key>"
+docker exec learnpath-ollama ollama pull nomic-embed-text
 ```
 
-This lab is self-contained.
+To use a hosted provider instead, set its key in the terminal. Never write a key in a source file.
+
+```powershell
+$env:OPENAI_API_KEY = "<your-openai-key>"
+```
+
+This lab stands alone. You do not need code from any other lab.
 
 ## 4. Step-by-Step Practice
 
-### Step 1 – Create the Web API project
+### Step 1 – Create the project
 
 ```powershell
 mkdir C:\LearnPath\Module09\Lab12
 cd C:\LearnPath\Module09\Lab12
-dotnet new webapi -n IncrementalKnowledgeApi -f net10.0 --use-controllers
-cd IncrementalKnowledgeApi
-Remove-Item .\WeatherForecast.cs
-Remove-Item .\Controllers\WeatherForecastController.cs
-Remove-Item .\IncrementalKnowledgeApi.http
+dotnet new console -n IncrementalIndexing -f net10.0
+cd IncrementalIndexing
 dotnet add package Microsoft.Extensions.AI --version 11.1.0
 dotnet add package Microsoft.Extensions.AI.OpenAI --version 11.1.0
-dotnet add package Microsoft.Data.SqlClient --version 6.1.8
-dotnet add package Npgsql --version 10.0.4
-dotnet add package Pgvector --version 0.3.2
 ```
 
-### Step 2 – Replace Program.cs
+**Replace the entire file:** `Program.cs`
+
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+```
+
+Each step below adds one small file (one idea) and one line here, so you can run the ideas one at a time.
+
+**Create:** `Embed.cs`
 
 ```csharp
 using System.ClientModel;
-using IncrementalKnowledgeApi.Services;
 using Microsoft.Extensions.AI;
 using OpenAI;
-using OpenAI.Chat;
-using OpenAI.Embeddings;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddControllers();
-builder.Services.AddSingleton<IChatClient>(_ => CreateChatClient());
-builder.Services.AddSingleton<IEmbeddingGenerator<string, Embedding<float>>>(_ => CreateEmbeddingGenerator());
-builder.Services.AddSingleton<IncrementalIndexer>();
-builder.Services.AddHostedService<InboxWatcher>();
-
-var app = builder.Build();
-await app.Services.GetRequiredService<IncrementalIndexer>().InitializeAsync();
-app.MapControllers();
-app.MapGet("/health", () => Results.Ok(new { status = "ready" }));
-app.Run();
-
-static IChatClient CreateChatClient()
+public static class Embed
 {
-    string? groqKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-    if (!string.IsNullOrWhiteSpace(groqKey))
+    public static IEmbeddingGenerator<string, Embedding<float>> Generator { get; } = Create();
+
+    public static async Task<float[]> TextAsync(string text) =>
+        (await Generator.GenerateAsync(text)).Vector.ToArray();
+
+    // 1.0 = same direction (same meaning), near 0 = unrelated.
+    public static double Cosine(float[] a, float[] b)
     {
-        return new ChatClient(
-            model: "openai/gpt-oss-20b",
-            credential: new ApiKeyCredential(groqKey),
-            options: new OpenAIClientOptions { Endpoint = new Uri("https://api.groq.com/openai/v1") })
-            .AsIChatClient();
+        double dot = 0, lengthA = 0, lengthB = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            dot += a[i] * b[i];
+            lengthA += a[i] * a[i];
+            lengthB += b[i] * b[i];
+        }
+        return dot / (Math.Sqrt(lengthA) * Math.Sqrt(lengthB));
     }
 
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
+    private static IEmbeddingGenerator<string, Embedding<float>> Create()
     {
-        return new ChatClient("gpt-4.1-mini", openAiKey).AsIChatClient();
+        string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        if (!string.IsNullOrWhiteSpace(openAiKey))
+            return new OpenAIClient(openAiKey)
+                .GetEmbeddingClient("text-embedding-3-small").AsIEmbeddingGenerator();
+
+        OpenAIClientOptions local = new() { Endpoint = new Uri("http://localhost:11434/v1") };
+        return new OpenAIClient(new ApiKeyCredential("ollama"), local)
+            .GetEmbeddingClient("nomic-embed-text").AsIEmbeddingGenerator();
     }
-
-    return new ChatClient(
-        model: "llama3.2:1b",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIChatClient();
-}
-
-static IEmbeddingGenerator<string, Embedding<float>> CreateEmbeddingGenerator()
-{
-    string? openAiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-    if (!string.IsNullOrWhiteSpace(openAiKey))
-    {
-        return new EmbeddingClient("text-embedding-3-small", openAiKey).AsIEmbeddingGenerator();
-    }
-
-    return new EmbeddingClient(
-        model: "nomic-embed-text",
-        credential: new ApiKeyCredential("ollama"),
-        options: new OpenAIClientOptions { Endpoint = new Uri("http://localhost:11434/v1") })
-        .AsIEmbeddingGenerator();
 }
 ```
 
-### Step 3 – Create the incremental indexer
+`Embed.cs` is plumbing. It picks an embedding provider (OpenAI, otherwise local Ollama) and offers `Embed.TextAsync(text)` and `Embed.Cosine(a, b)`.
 
-Create `Services\IncrementalIndexer.cs`:
+**Create:** `Index.cs`
 
 ```csharp
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Data.SqlClient;
-using Microsoft.Extensions.AI;
-using Npgsql;
-using Pgvector;
 
-namespace IncrementalKnowledgeApi.Services;
-
-public sealed class IncrementalIndexer(IEmbeddingGenerator<string, Embedding<float>> embeddings)
+public static class Index
 {
-    private const string Sql = "Server=localhost,1433;Database=NorthwindKnowledge12;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True";
-    private const string Pg = "Host=localhost;Port=5433;Username=learnpath;Password=LearnPath!2026;Database=learnpath";
-    public string InboxPath { get; } = Path.Combine(AppContext.BaseDirectory, "inbox");
+    public static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..8];
 
-    public async Task InitializeAsync()
+    // What must be done? A pure comparison: no model, no change.
+    public static (List<string> Add, List<string> Change, List<string> Delete, int Same) Compare(
+        Dictionary<string, string> files, Dictionary<string, string> indexedHashes)
     {
-        Directory.CreateDirectory(InboxPath);
-        string packingNote = Path.Combine(InboxPath, "packing-note-ORD-1001.txt");
-        if (!File.Exists(packingNote))
+        List<string> add = [], change = [];
+        int same = 0;
+        foreach (var (name, text) in files)
         {
-            await File.WriteAllTextAsync(packingNote, "Packing note for ORD-1001. Northwind Retail total 32.08. Staged on lane B.");
+            if (!indexedHashes.TryGetValue(name, out string? old)) add.Add(name);
+            else if (old != Hash(text)) change.Add(name);
+            else same++;
         }
-
-        await using (SqlConnection master = new("Server=localhost,1433;Database=master;User Id=sa;Password=LearnPath!2026;TrustServerCertificate=True"))
-        {
-            await master.OpenAsync();
-            await using SqlCommand createDb = new("IF DB_ID('NorthwindKnowledge12') IS NULL CREATE DATABASE [NorthwindKnowledge12];", master);
-            await createDb.ExecuteNonQueryAsync();
-        }
-
-        await using SqlConnection sql = new(Sql);
-        await sql.OpenAsync();
-        await using SqlCommand table = new("""
-            IF OBJECT_ID('dbo.DocumentHashes') IS NULL
-            CREATE TABLE dbo.DocumentHashes (
-                FileName nvarchar(260) PRIMARY KEY,
-                ContentHash nvarchar(64) NOT NULL,
-                IndexedAt datetime2 NOT NULL
-            );
-            """, sql);
-        await table.ExecuteNonQueryAsync();
-
-        Embedding<float> probe = await embeddings.GenerateAsync("probe");
-        NpgsqlDataSourceBuilder builder = new(Pg);
-        builder.UseVector();
-        await using NpgsqlDataSource dataSource = builder.Build();
-        await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-        await ExecuteAsync(connection, "CREATE EXTENSION IF NOT EXISTS vector");
-        await connection.ReloadTypesAsync();
-        await ExecuteAsync(connection, $"""
-            CREATE TABLE IF NOT EXISTS knowledge_chunks_12 (
-                file_name text PRIMARY KEY,
-                chunk_text text NOT NULL,
-                embedding vector({probe.Vector.Length}) NOT NULL
-            );
-            """);
-
-        await IndexInboxAsync();
-    }
-
-    public async Task IndexInboxAsync()
-    {
-        foreach (string path in Directory.GetFiles(InboxPath, "*.txt"))
-        {
-            await IndexFileAsync(path);
-        }
-    }
-
-    public async Task IndexFileAsync(string path)
-    {
-        string fileName = Path.GetFileName(path);
-        string text = await File.ReadAllTextAsync(path);
-        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-
-        await using SqlConnection sql = new(Sql);
-        await sql.OpenAsync();
-        await using (SqlCommand existing = new("SELECT ContentHash FROM dbo.DocumentHashes WHERE FileName = @fileName", sql))
-        {
-            existing.Parameters.AddWithValue("@fileName", fileName);
-            string? current = (string?)await existing.ExecuteScalarAsync();
-            if (string.Equals(current, hash, StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine($"Skipped unchanged: {fileName}");
-                return;
-            }
-        }
-
-        Embedding<float> embedding = await embeddings.GenerateAsync(text);
-        NpgsqlDataSourceBuilder builder = new(Pg);
-        builder.UseVector();
-        await using NpgsqlDataSource dataSource = builder.Build();
-        await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-        await using (NpgsqlCommand upsert = new("""
-            INSERT INTO knowledge_chunks_12 (file_name, chunk_text, embedding)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (file_name) DO UPDATE SET chunk_text = EXCLUDED.chunk_text, embedding = EXCLUDED.embedding
-            """, connection))
-        {
-            upsert.Parameters.AddWithValue(fileName);
-            upsert.Parameters.AddWithValue(text);
-            upsert.Parameters.AddWithValue(new Vector(embedding.Vector.ToArray()));
-            await upsert.ExecuteNonQueryAsync();
-        }
-
-        await using SqlCommand saveHash = new("""
-            MERGE dbo.DocumentHashes AS target
-            USING (SELECT @fileName AS FileName, @hash AS ContentHash) AS source
-            ON target.FileName = source.FileName
-            WHEN MATCHED THEN UPDATE SET ContentHash = source.ContentHash, IndexedAt = SYSUTCDATETIME()
-            WHEN NOT MATCHED THEN INSERT (FileName, ContentHash, IndexedAt) VALUES (source.FileName, source.ContentHash, SYSUTCDATETIME());
-            """, sql);
-        saveHash.Parameters.AddWithValue("@fileName", fileName);
-        saveHash.Parameters.AddWithValue("@hash", hash);
-        await saveHash.ExecuteNonQueryAsync();
-        Console.WriteLine($"Indexed: {fileName}");
-    }
-
-    public async Task<string> RetrieveAsync(string question)
-    {
-        Embedding<float> query = await embeddings.GenerateAsync(question);
-        NpgsqlDataSourceBuilder builder = new(Pg);
-        builder.UseVector();
-        await using NpgsqlDataSource dataSource = builder.Build();
-        await using NpgsqlConnection connection = await dataSource.OpenConnectionAsync();
-        await using NpgsqlCommand search = new("SELECT chunk_text FROM knowledge_chunks_12 ORDER BY embedding <=> $1 LIMIT 1", connection);
-        search.Parameters.AddWithValue(new Vector(query.Vector.ToArray()));
-        return (string?)await search.ExecuteScalarAsync() ?? string.Empty;
-    }
-
-    private static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
-    {
-        await using NpgsqlCommand command = new(sql, connection);
-        await command.ExecuteNonQueryAsync();
+        return (add, change, indexedHashes.Keys.Except(files.Keys).ToList(), same);
     }
 }
 ```
 
-Create `Services\InboxWatcher.cs`:
+### Step 2 – Find the difference
+
+> **Concept.** Store a **hash** (a fingerprint) of each document in the index. Then a simple comparison of two lists tells you what is new, changed, deleted or the same. No model is needed.
+
+**Create:** `Difference.cs`
 
 ```csharp
-namespace IncrementalKnowledgeApi.Services;
-
-public sealed class InboxWatcher(IncrementalIndexer indexer) : BackgroundService
+public static class Difference
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    public static Task RunAsync()
     {
-        using FileSystemWatcher watcher = new(indexer.InboxPath, "*.txt")
+        Dictionary<string, string> yesterday = new()
         {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            EnableRaisingEvents = true
+            ["returns.txt"] = "Returns within 14 days.", ["delivery.txt"] = "Delivery in 3 days.", ["summer-sale.txt"] = "20 % off until August."
         };
+        Dictionary<string, string> hashes = yesterday.ToDictionary(f => f.Key, f => Index.Hash(f.Value));
 
-        watcher.Changed += async (_, args) => await SafeIndexAsync(args.FullPath);
-        watcher.Created += async (_, args) => await SafeIndexAsync(args.FullPath);
-
-        while (!stoppingToken.IsCancellationRequested)
+        Dictionary<string, string> today = new()
         {
-            await Task.Delay(1000, stoppingToken);
-        }
-    }
-
-    private async Task SafeIndexAsync(string path)
-    {
-        try
+            ["returns.txt"] = "Returns within 30 days.",             // changed
+            ["delivery.txt"] = "Delivery in 3 days.",                // the same
+            ["gifts.txt"] = "Gift wrapping costs 2.00."              // new; the summer sale was deleted
+        };
+        foreach (var (label, files) in new[] { ("today", today), ("nothing happened", yesterday) })
         {
-            await Task.Delay(300);
-            await indexer.IndexFileAsync(path);
+            var d = Index.Compare(files, hashes);
+            Console.WriteLine($"{label}: add [{string.Join(", ", d.Add)}] change [{string.Join(", ", d.Change)}] delete [{string.Join(", ", d.Delete)}] same {d.Same}");
         }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Index failed: {ex.Message}");
-        }
+        return Task.CompletedTask;
     }
 }
 ```
 
-### Step 4 – Create the controller
-
-Create `Models\AskRequest.cs`:
+Add this line at the end of `Program.cs`, then run it:
 
 ```csharp
-namespace IncrementalKnowledgeApi.Models;
-
-public sealed record AskRequest(string Question);
+if (only is "all" or "1") await Difference.RunAsync();
 ```
-
-Create `Controllers\KnowledgeController.cs`:
-
-```csharp
-using IncrementalKnowledgeApi.Models;
-using IncrementalKnowledgeApi.Services;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.AI;
-
-namespace IncrementalKnowledgeApi.Controllers;
-
-[ApiController]
-[Route("api/[controller]")]
-public class KnowledgeController(IncrementalIndexer indexer, IChatClient chatClient) : ControllerBase
-{
-    [HttpPost("ask")]
-    public async Task<IActionResult> Ask(AskRequest request, CancellationToken cancellationToken)
-    {
-        string passage = await indexer.RetrieveAsync(request.Question);
-        ChatResponse response = await chatClient.GetResponseAsync(
-            $"Answer only from this passage.\nPassage: {passage}\nQuestion: {request.Question}",
-            cancellationToken: cancellationToken);
-
-        return Ok(new { answer = response.Text, passage });
-    }
-}
-```
-
-### Step 5 – Build
 
 ```powershell
-dotnet build
+dotnet run -- 1
 ```
+
+Output:
+
+```text
+today: add [gifts.txt] change [returns.txt] delete [summer-sale.txt] same 1
+nothing happened: add [] change [] delete [] same 3
+```
+
+Why a hash and not the date of the file? A copy or a backup changes the date without changing the text. A hash looks only at the content.
+
+### Step 3 – Full rebuild or difference
+
+> **Concept.** The work should depend on the number of **changes**, and not on the number of documents. We change 1 and add 1 of about 80 documents, and measure both ways.
+
+**Create:** `FullOrDifference.cs`
+
+```csharp
+using System.Diagnostics;
+
+public static class FullOrDifference
+{
+    public static async Task RunAsync()
+    {
+        Dictionary<string, string> files = Enumerable.Range(1, 80).ToDictionary(i => $"doc{i}.txt", i => $"Document {i}: rule number {i} of our company handbook.");
+        Dictionary<string, string> hashes = files.ToDictionary(f => f.Key, f => Index.Hash(f.Value));
+        await Embed.TextAsync("warm up");
+        files["doc7.txt"] = "Document 7: this rule was changed today.";
+        files["doc81.txt"] = "Document 81: a new rule.";
+
+        Stopwatch watch = Stopwatch.StartNew();
+        foreach (string text in files.Values) await Embed.TextAsync(text);
+        Console.WriteLine($"full rebuild: {files.Count,2} embeddings, {watch.ElapsedMilliseconds,5} ms");
+
+        watch.Restart();
+        var d = Index.Compare(files, hashes);
+        foreach (string name in d.Add.Concat(d.Change)) await Embed.TextAsync(files[name]);
+        Console.WriteLine($"difference  : {d.Add.Count + d.Change.Count,2} embeddings, {watch.ElapsedMilliseconds,5} ms");
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "2") await FullOrDifference.RunAsync();
+```
+
+```powershell
+dotnet run -- 2
+```
+
+Output:
+
+```text
+full rebuild: 81 embeddings,  3339 ms
+difference  :  2 embeddings,    68 ms
+```
+
+With a hosted model you also save the money for the other 79 texts.
+
+### Step 4 – The forgotten delete
+
+> **Concept.** Adding and changing feels natural. Deleting is often forgotten, because nothing seems to be broken. But the deleted document lives on in the index, and the assistant still uses it.
+
+**Create:** `ForgottenDelete.cs`
+
+```csharp
+public static class ForgottenDelete
+{
+    public static async Task RunAsync()
+    {
+        Dictionary<string, string> index = new() { ["summer-sale.txt"] = "Summer sale: 20 percent off on all mugs.", ["delivery.txt"] = "Delivery takes 3 working days." };
+        string[] folder = ["delivery.txt"];                                   // the sale is over, the file was deleted
+
+        foreach (bool withDelete in new[] { false, true })
+        {
+            if (withDelete) foreach (string gone in index.Keys.Except(folder).ToList()) index.Remove(gone);
+            float[] q = await Embed.TextAsync("Is there a discount on mugs?");
+            (string Text, double Score) best = ("", -1);
+            foreach (string text in index.Values)
+            {
+                double s = Embed.Cosine(q, await Embed.TextAsync(text));
+                if (s > best.Score) best = (text, s);
+            }
+            Console.WriteLine($"{(withDelete ? "with delete   " : "without delete")}: {best.Score:0.000} {(best.Score >= 0.5 ? best.Text : "nothing found")}");
+        }
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "3") await ForgottenDelete.RunAsync();
+```
+
+```powershell
+dotnet run -- 3
+```
+
+Output:
+
+```text
+without delete: 0.793 Summer sale: 20 percent off on all mugs.
+with delete   : 0.311 nothing found
+```
+
+> **A safety rule.** If the folder is suddenly empty, probably the network drive is missing and not all your documents. Stop if a run wants to delete more than, for example, 20 percent of the index, and ask a person.
+
+### Step 5 – Compare chunks
+
+> **Concept.** A handbook has 200 chunks, and somebody corrects one sentence. With a hash for the **file**, you embed 200 chunks again. With a hash for each **chunk**, only one.
+
+**Create:** `ChunkLevel.cs`
+
+```csharp
+public static class ChunkLevel
+{
+    public static Task RunAsync()
+    {
+        string[] before = Enumerable.Range(1, 200).Select(i => $"Paragraph {i}: text of rule {i}.").ToArray();
+        string[] corrected = [.. before];
+        corrected[41] = "Paragraph 42: corrected text of rule 42.";
+        string[] inserted = ["Paragraph 0: a new introduction.", .. before];
+
+        HashSet<string> known = before.Select(Index.Hash).ToHashSet();
+        foreach (var (label, chunks) in new[] { ("one sentence corrected", corrected), ("new paragraph at the top", inserted) })
+            Console.WriteLine($"{label,-25}: file hash -> {chunks.Length} new embeddings | chunk hash -> {chunks.Count(c => !known.Contains(Index.Hash(c)))}");
+        return Task.CompletedTask;
+    }
+}
+```
+
+Add this line at the end of `Program.cs`, then run it:
+
+```csharp
+if (only is "all" or "4") await ChunkLevel.RunAsync();
+```
+
+```powershell
+dotnet run -- 4
+```
+
+Output:
+
+```text
+one sentence corrected   : file hash -> 200 new embeddings | chunk hash -> 1
+new paragraph at the top : file hash -> 201 new embeddings | chunk hash -> 1
+```
+
+This works because we cut at paragraphs. With chunks of a fixed length, one new sentence at the top moves **all** borders, and every chunk is different. This is one more reason for natural borders (Lab 04).
 
 ## 5. Execution
 
-```powershell
-dotnet run --urls http://localhost:5692
-```
-
-Wait until the API prints that it is listening and the original packing note is indexed.
-
-Create `ask.json`:
-
-```json
-{
-  "question": "Which lane is ORD-1001 staged on?"
-}
-```
+Run every part in order:
 
 ```powershell
-curl.exe -s -X POST http://localhost:5692/api/knowledge/ask -H "Content-Type: application/json" --data-binary "@ask.json"
+dotnet run
 ```
 
-The first passage must contain `lane B`.
-
-Find the inbox folder. For `dotnet run`, it is usually under `bin\Debug\net10.0\inbox`. Update the packing note:
+Or run one part, for example part 2:
 
 ```powershell
-Set-Content -Path .\bin\Debug\net10.0\inbox\packing-note-ORD-1001.txt -Value "Packing note for ORD-1001. Northwind Retail total 32.08. Staged on lane C." -Encoding utf8
+dotnet run -- 2
 ```
 
-Wait about 3 seconds, then ask again:
+Your finished `Program.cs`:
 
-```powershell
-curl.exe -s -X POST http://localhost:5692/api/knowledge/ask -H "Content-Type: application/json" --data-binary "@ask.json"
+```csharp
+// dotnet run        -> runs every part
+// dotnet run -- 2   -> runs only part 2
+Console.OutputEncoding = System.Text.Encoding.UTF8;   // show é, ₹ and emoji correctly
+string only = args.FirstOrDefault() ?? "all";
+
+if (only is "all" or "1") await Difference.RunAsync();
+if (only is "all" or "2") await FullOrDifference.RunAsync();
+if (only is "all" or "3") await ForgottenDelete.RunAsync();
+if (only is "all" or "4") await ChunkLevel.RunAsync();
 ```
 
 ## 6. Expected Output
 
-The first ask passage contains `lane B`. After the file change, the API prints `Indexed: packing-note-ORD-1001.txt` and the next passage contains `lane C`. Answers vary and must be non-empty.
+Parts 1 and 4 are exact. Times and scores depend on your computer and model.
+
+| When do you need a full rebuild? | Why |
+|---|---|
+| New embedding model | Old vectors do not fit any more |
+| New way of chunking or cleaning | All chunks change |
+| Only new documents | Not needed |
 
 ## 7. Verification
 
-1. Confirm `/health` returns 200.
-2. Confirm the first passage contains `lane B`.
-3. Change the inbox file to lane `C` and confirm the worker reindexes it.
-4. Confirm the second passage contains `lane C`.
-5. Restart the API without changing the file and confirm the unchanged hash is skipped.
+1. Part 1: each of the four situations appears once.
+2. Part 2: only two embeddings are created.
+3. Part 3: the old sale appears only without the delete.
+4. **Try it.** In part 1, rename `delivery.txt` to `shipping.txt`. What does the comparison say? (One delete and one add.)
+5. **Think.** The program stops in the middle of a run. When may you store the new hash? (Only after the vectors are saved. Then the next run repeats the open work.)
+
+**Key takeaways**
+
+- Compare first, then do only what is needed.
+- Deleting is as important as adding.
+- A hash for each chunk saves the most.
+
+You have finished Module 09. Module 10 improves each step of this pipeline.
